@@ -590,3 +590,6 @@ ClickHouse is also a distributed database. Large models are often split across m
 or by expert, when they don't fit on one. Weight tables could be sharded the same way, and the same
 query could run across a cluster, so that splitting a model would become ordinary sharding. Those
 are the next experiments.
+
+The schema, the loader and the steps to run the query yourself are in
+[knoguchi/clickhouse-granite](https://github.com/knoguchi/clickhouse-granite).
