@@ -1,0 +1,28 @@
+---
+# minima's stylesheet, plus a code palette in which SQL keywords stand out
+# (minima 2.5 only makes them bold black)
+---
+
+@import "minima";
+
+.highlight {
+  .k, .kd, .kn, .kp, .kr, .kt, .kc, .ow { color: #cf222e; font-weight: 600; }   // SELECT, FROM, AS, AND
+  .o { color: #cf222e; font-weight: normal; }                                    // operators
+  .s, .s1, .s2, .sb, .sd, .se, .sh, .si, .sx { color: #0a3069; }                 // strings
+  .m, .mi, .mf, .mh, .mo, .il { color: #0550ae; }                                // numbers
+  .nb, .nf, .bp { color: #8250df; }                                              // built-in names
+  .c, .c1, .cm, .cs, .cp { color: #6e7781; font-style: italic; }                 // comments
+  .nt { color: #116329; }                                                        // JSON keys
+}
+
+// Mermaid diagrams: no code-block frame around them
+pre.mermaid {
+  background: none;
+  border: none;
+  text-align: center;
+  overflow-x: auto;
+}
+
+// footer: just the copyright line
+.site-footer { padding: 20px 0; }
+.copyright { margin: 0; font-size: 14px; color: #828282; }

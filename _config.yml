@@ -1,0 +1,17 @@
+title: Kenji Noguchi
+author: Kenji Noguchi
+github_username: knoguchi
+timezone: America/Los_Angeles
+
+theme: minima
+plugins:
+  - jekyll-feed
+  - jekyll-seo-tag
+
+permalink: /:year/:month/:day/:title/
+
+exclude:
+  - Gemfile
+  - Gemfile.lock
+  - vendor
+  - README.md
