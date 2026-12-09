@@ -8,6 +8,10 @@ math: true
 mermaid: true
 ---
 
+> **Update:** The repo is now [knoguchi/clickhouse-llm](https://github.com/knoguchi/clickhouse-llm),
+> with multi-model support, Qwen3 30B-A3B, and the tokenizer in SQL instead of llama-server. See
+> [the follow-up]({% post_url 2026-12-08-qwen3-30b-in-one-clickhouse-select %}).
+
 ![clickhouse-client running SELECT queryLLM('granite', 'What is the capital of Japan?'). Result: The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital since 1868. Tok. 1 row in set. Elapsed: 111.259 sec. Processed 32.65 million rows, 101.12 GB (293.47 thousand rows/s., 908.83 MB/s.) Peak memory usage: 172.12 MiB.]({{ "/assets/images/queryllm-terminal.png" | relative_url }})
 
 There is no `countries` table. The answer was written by a large language model (LLM) running
@@ -592,4 +596,4 @@ query could run across a cluster, so that splitting a model would become ordinar
 are the next experiments.
 
 The schema, the loader and the steps to run the query yourself are in
-[knoguchi/clickhouse-granite](https://github.com/knoguchi/clickhouse-granite).
+[knoguchi/clickhouse-llm](https://github.com/knoguchi/clickhouse-llm).
