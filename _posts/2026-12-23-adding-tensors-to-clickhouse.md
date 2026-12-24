@@ -92,7 +92,7 @@ FROM inference_data;
 
 `tensor_run` is for everything larger.
 
-## A model is data
+## A model is stored in tables
 
 You might expect to write a model as nested SQL functions:
 
@@ -101,7 +101,7 @@ SELECT softmax(matmul(features, weights) + bias) FROM ...  -- not possible yet
 ```
 
 That reads well for three operators. A language model has thousands, written by a script, not by
-someone typing SQL. So a model is stored in tables instead:
+someone typing SQL. So a model has two parts, each in a table:
 
 - **The graph** says what to compute. It's a DAG of operators, stored as one text in one row.
 - **The weights** are the trained numbers, one row per tensor.
