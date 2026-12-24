@@ -7,6 +7,8 @@ tags: [clickhouse, sql, llm, tensors]
 mermaid: true
 ---
 
+![clickhouse-client running SELECT llm_generate_q8('granite', 'What is the capital of Japan?'). Result: The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital since 1868. Tok. 1 row in set. Elapsed: 1.853 sec. Processed 472.16 thousand rows, 412.45 MB (254.85 thousand rows/s., 222.62 MB/s.) Peak memory usage: 22.73 MiB.]({{ "/assets/images/tensor-terminal.png" | relative_url }})
+
 [clickhouse-llm]({% post_url 2026-12-06-i-asked-clickhouse-for-the-capital-of-japan %}) started as a joke: a language model written entirely in SQL. It was never meant to be fast, and it
 wasn't. Every matrix multiplication was a `JOIN` and a `GROUP BY`. So I gave ClickHouse a native `Tensor` type
 to see how much faster it could get.
