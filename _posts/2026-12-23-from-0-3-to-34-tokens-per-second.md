@@ -37,7 +37,9 @@ The tensor version and the pure SQL version match, token for token.
 
 ## Results
 
-| | pure SQL | Tensor Engine | AVX2, `Float32` weights | AVX2, 8-bit weights |
+The last three columns are Tensor Engine:
+
+| | pure SQL | without AVX2, `Float32` weights | AVX2, `Float32` weights | AVX2, 8-bit weights |
 |---|---:|---:|---:|---:|
 | 100,000 vectors × one 768 × 256 matrix | 15 s | 1.1 s | **0.24 s** | 0.44 s |
 | language model, after the first token | 0.3 tok/s | 11 tok/s | 15 tok/s | **34 tok/s** |
