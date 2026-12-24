@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "Adding tensors to ClickHouse"
-description: "A Tensor type, matmul and tensor_run in a fork of ClickHouse, and how to run a chain of tensor operations in one call."
+description: "A Tensor type, matmul and tensor_run in a fork of ClickHouse, and how to run a graph of tensor operations in one call."
 date: 2026-12-23 10:00:00 -0800
 tags: [clickhouse, sql, tensors]
 mermaid: true
@@ -64,7 +64,7 @@ A tensor can't be part of a sorting key.
 | function | arguments | result |
 |---|---|---|
 | `matmul(a, b)` | a vector or matrix, and a matrix, with fixed shapes | their product, a `Tensor` |
-| `tensor_run(graph, 'table', inputs...)` | a chain of operations as text, the table with its constant tensors, and the inputs of each row | a tuple with one `Tensor` per output |
+| `tensor_run(graph, 'table', inputs...)` | a graph of operations as text, the table with its constant tensors, and the inputs of each row | a tuple with one `Tensor` per output |
 
 `matmul` is enough for a linear model:
 
@@ -92,37 +92,45 @@ FROM inference_data;
 
 `tensor_run` is for everything larger.
 
-## Chaining tensor operations
+## A graph of tensor operations
 
-You might expect to chain tensor operations as nested SQL functions:
+You might expect to combine tensor operations as nested SQL functions:
 
 ```sql
 SELECT softmax(matmul(features, weights) + bias) FROM ...  -- not possible yet
 ```
 
 That reads well for three operations. A language model has thousands, written by a script, not by
-someone typing SQL. So the chain is stored in two tables:
+someone typing SQL, and many results are used more than once. So the operations are a graph, stored in
+two tables:
 
 - **The graph** says what to compute. It's a DAG of operators, stored as one text in one row.
 - **The weights** are the constant tensors of the graph, one row per tensor.
 
-`tensor_run` reads both and hands them to Tensor Engine together with the rows of the query:
+For each row of the query, `tensor_run` sends the input tensors through the graph:
 
 ```mermaid
-flowchart LR
-    G[("graphs<br/>one text per graph")] --> T["tensor_run"]
-    W[("weights<br/>one row per tensor")] --> T
-    F[("features<br/>one row per item")] --> T
-    T --> E["Tensor Engine<br/>runs the operators"]
-    E --> R["one result per item"]
+flowchart TB
+    G[("table: graph")] -->|"which operations"| run
+    W[("table: weights")] -->|"constant tensors"| run
+    Q["row of the query"] -->|"input tensors"| run
+
+    subgraph run["tensor_run, computed by Tensor Engine"]
+        direction LR
+        A["matmul"] -->|tensor| B["add"]
+        B -->|tensor| C["softmax"]
+        B -->|"the same tensor"| D["top_k_indices"]
+    end
+
+    run -->|"output tensors"| R["row of the result"]
 
     classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
     classDef io fill:#e8f5e9,stroke:#43a047,color:#1b5e20
-    class T,E compute
-    class G,W,F,R io
+    class A,B,C,D compute
+    class G,W,Q,R io
 ```
 
-A new graph is an `INSERT`, not new code. ClickHouse sees one function call, however long the chain is, and
+A new graph is an `INSERT`, not new code. ClickHouse sees one function call, however large the graph is, and
 the results between the operators never become ClickHouse columns.
 
 Nested functions could be added on top: ClickHouse would turn the expression into the same kind of graph.
@@ -150,26 +158,75 @@ INSERT INTO classifier VALUES
     (1, ([2], [2, 0]));                 -- bias
 ```
 
-The formulas become a graph, one operator per line. Every line makes a value, numbered from 0, and the
-operators refer to their operands by these numbers:
+The formulas become a graph:
 
 ```sql
 CREATE TABLE graphs (name String, graph String)
 ENGINE = MergeTree ORDER BY name;
 
-INSERT INTO graphs VALUES ('classifier', 'tensor-graph 1
-input Float32 shared fixed 3 2   # 0: weights
-input Float32 shared fixed 2     # 1: bias
-input Float32 per_row unknown    # 2: features
-matmul 2 0                       # 3: features × weights
-add 3 1                          # 4: scores = 3 + bias
-softmax 4                        # 5: probabilities
-top_k_indices 4 1                # 6: class, the top 1 of the scores
-output 5 6');
+INSERT INTO graphs VALUES ('classifier', '
+(graph
+  (shared weights Float32 (3 2))
+  (shared bias Float32 (2))
+  (per_row features Float32)
+  (let* ((scores (add (matmul features weights) bias)))
+    (output (softmax scores)
+            (top_k_indices scores 1))))');
 ```
 
-`shared` inputs are the same for all rows and come from the `classifier` table. `per_row` inputs come from the
-query. `tensor_run` puts it all together:
+### The graph format
+
+A graph is written like LISP: `(operator operands... parameters...)`. It has three parts.
+
+**Inputs** have a name, a type and a shape:
+
+- **`shared`** is a constant tensor, the same for all rows. The first one is `position` 0 in the weights table, the
+  second one is `position` 1, and so on.
+- **`per_row`** is an argument of `tensor_run`, in the order of the arguments.
+- `(3 2)` is the shape, here a 3 × 2 matrix. Without it, the shape comes from the data.
+
+**`let*`** gives names to results, so that they can be used more than once. `softmax` and `top_k_indices` both use
+`scores`, which is computed once. Each name can use the names before it.
+
+**`output`** lists the results. Each one becomes an element of the result tuple.
+
+For a row with the features `[1, 2, 3]`:
+
+| expression | result |
+|---|---|
+| `(matmul features weights)` | `[4,5]` |
+| `scores` = `(add ... bias)` | `[6,5]` |
+| `(softmax scores)` | `[0.73,0.27]` |
+| `(top_k_indices scores 1)` | `[0]` |
+
+### Operators
+
+`a`, `b` and `indices` are tensors: a name or another expression. The rest are plain numbers. Axes count from 0.
+
+| expression | result |
+|---|---|
+| `(matmul a b)` | matrix product |
+| `(add a b)` | `a + b`, element by element |
+| `(mul a b)` | `a × b`, element by element |
+| `(exp a)` | `e` to the power of each element |
+| `(sqrt a)` | square root of each element |
+| `(reciprocal a)` | `1 / a` for each element |
+| `(softmax a)` | probabilities along the last axis |
+| `(reduce_sum a axis)` | sum along an axis, whose size becomes 1 |
+| `(concat a b axis)` | `a` and `b` joined along an axis |
+| `(slice a axis start length)` | a part of an axis |
+| `(reshape a sizes...)` | the same elements in another shape |
+| `(transpose a axes...)` | the axes in another order |
+| `(gather a indices axis)` | the positions of an axis that `indices` lists |
+| `(top_k_values a k)` | the `k` largest elements along the last axis |
+| `(top_k_indices a k)` | their positions |
+
+`add` and `mul` also take a number: `(add scores 2.5)` adds 2.5 to every element. They repeat a dimension of size 1
+to fit the other operand, like NumPy.
+
+In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
+
+### The query
 
 ```sql
 WITH
@@ -192,27 +249,26 @@ ClickHouse only reads the tables and passes the graph, the weights and the featu
 
 ## Example: a language model
 
-[Granite]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}) works the same way, with 242 tensors of weights and a graph of 2,717 lines, or 52 KB.
+[Granite]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}) works the same way, with 242 tensors of weights and a graph of 2,497 lines, or 106 KB.
 
 The weights come from a [GGUF file](https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF),
 converted from 8-bit to `Float32`, one row per tensor. The graph isn't in that file: GGUF has the weights and
-parameters such as the number of layers, but not the computation. A Python script of about 150 lines writes the
+parameters such as the number of layers, but not the computation. A Python script of about 200 lines writes the
 graph. It follows [llama.cpp](https://github.com/ggml-org/llama.cpp)'s implementation of Granite, rewritten by hand
 with the 15 operators.
 
-This is the normalization at the start of the first layer:
+This is the normalization at the start of the first layer, and the first product of its attention:
 
-```
-mul 253 253                       # the hidden state, squared
-reduce_sum 258 1
-scalar Float32 0.0009765625       # 1/1024, for the mean
-mul 259 260
-scalar Float32 9.999999974752427e-7
-add 261 262
-sqrt 263
-reciprocal 264
-mul 253 265
-mul 266 3                         # times a weight
+```lisp
+(t8 (mul t3 t3))                       ; t3 is the hidden state
+(t9 (reduce_sum t8 1))
+(t10 (mul t9 0.0009765625))            ; 1/1024, for the mean
+(t11 (add t10 9.999999974752427e-07))
+(t12 (sqrt t11))
+(t13 (reciprocal t12))
+(t14 (mul t3 t13))
+(t15 (mul t14 blk.0.attn_norm.weight))
+(t16 (matmul t15 blk.0.attn_q.weight))
 ```
 
 Attention, rotary embeddings, SiLU and the mixture of experts are built from the same operators.
