@@ -14,6 +14,8 @@ What is the capital of Japan?
 The answer ends in the middle of “Tokyo”. I gave IBM's Granite 3.1 1B-A400M the same limit of
 32 tokens and got the same 32 tokens back. In this round of tests the SQL version took 139 seconds. The query above took **1.4 seconds**.
 
+Unless otherwise noted, all llama.cpp timings in this post are for a single CPU thread.
+
 [clickhouse-llm](https://github.com/knoguchi/clickhouse-llm) started as a joke. Could I write a language
 model entirely in SQL? By the time I had [Qwen3 30B running]({% post_url 2026-12-08-qwen3-30b-in-one-clickhouse-select %}),
 even the tokenizer was SQL. There was one fairly obvious way to make it faster. I could change ClickHouse.
@@ -38,7 +40,7 @@ the next token and a longer cache. The weights stay in memory between calls.
 
 That got me from **0.3 to 11 tokens per second**, with the weights still in `Float32`.
 
-## A 4.7× faster matrix multiply. A 1.3× faster model.
+## A 4.7× faster matrix multiply. A 1.4× faster model.
 
 Here is where Tensor Engine spent its time running Granite.
 
@@ -161,15 +163,26 @@ The gain was bigger in the benchmark where the matrix fits in the CPU cache.
 | With Q8_0 weights | 26 tok/s | |
 | With fewer copies and faster reads | 34 tok/s | |
 | With 8-bit multiplication | **37 tok/s** | **1.4 s** |
-| llama.cpp | 37 tok/s | |
 
-I caught up with llama.cpp on this test. The **123×** is the change in the rate after the first token.
+The **123×** is the change in the rate after the first token, from 0.3 to 37 tok/s.
 I measured it by generating one token, then more, and dividing the extra tokens by the extra time.
-The 0.15 seconds I reported for llama.cpp in the first post timed a whole answer.
 
 Tensor Engine ran on one CPU thread with the weights already in memory. Pure SQL used ClickHouse's
 defaults, about two threads on average. The matrix timings are separate. I called `matmul` from
 Rust with 8,192 vectors per batch and took the median of several runs.
+
+## How close did I get to llama.cpp?
+
+I ran llama.cpp with the same 32-token limit.
+
+| llama.cpp, 32 tokens | Whole answer | After the first token |
+|---|---:|---:|
+| CPU, 1 thread | **1.32 s** | 36 tok/s |
+| CPU, 8 threads | 0.31 s | 130 tok/s |
+| GPU | 0.07 s | 500 tok/s |
+
+On one CPU thread, llama.cpp took **1.32 seconds** for the whole answer.
+Tensor Engine took **1.4 seconds**. Inside ClickHouse.
 
 ## Conclusion
 

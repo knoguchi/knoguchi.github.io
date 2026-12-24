@@ -10,16 +10,19 @@ Why write a matrix library when I could use PyTorch? I timed both ways of multip
 100,000 vectors by a 768 × 256 matrix on one CPU thread. Then I changed where I started
 and stopped the clock.
 
-| | multiply | table to table |
+| | multiply only | table to table |
 |---|---:|---:|
-| Tensor Engine in ClickHouse | 0.24 s | 0.45 s |
+| Tensor Engine | 0.24 s | 0.45 s |
 | PyTorch 2.16 | 0.29 s | 1.4 s |
 | TensorFlow 2.22 | 0.26 s | 1.8 s |
 | ONNX Runtime 1.32 | 0.31 s | 0.8 s |
 
-For the first column the inputs were already in memory. For the second I started with a
-ClickHouse table and wrote the results back to a table. The gap between PyTorch and
-Tensor Engine went from 0.05 seconds to almost a second.
+For the first column, the inputs were already in memory. I got **0.24 seconds** by
+calling Tensor Engine's `matmul` directly from Rust, outside ClickHouse.
+
+For the second column, I read the inputs from a ClickHouse table and wrote the results
+back to a table. Running `matmul` inside ClickHouse took **0.45 seconds** from table to table.
+The gap between PyTorch and Tensor Engine went from 0.05 seconds to almost a second.
 
 That second column is the one I care about when I write a `SELECT`. How much work does
 it take to get the data into the library and the answer back out?

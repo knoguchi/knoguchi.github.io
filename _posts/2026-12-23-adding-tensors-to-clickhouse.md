@@ -130,8 +130,8 @@ INSERT INTO classifier VALUES
 I borrowed S-expressions from Lisp to describe the graph. Here is the entire computation in one `INSERT`.
 
 ```sql
-CREATE TABLE graphs (name String, graph String)
-ENGINE = MergeTree ORDER BY name;
+CREATE TABLE graphs (model String, graph String)
+ENGINE = MergeTree ORDER BY model;
 
 INSERT INTO graphs VALUES ('classifier', '
 (graph
@@ -150,7 +150,7 @@ reads the first winning index, which can be zero.
 
 ```sql
 WITH
-    (SELECT graph FROM graphs WHERE name = 'classifier') AS graph,
+    (SELECT graph FROM graphs WHERE model = 'classifier') AS graph,
     tensor_run(graph, 'classifier', features) AS out
 SELECT id, out.1.data AS probabilities, out.2.data[1] AS class
 FROM inference_data
@@ -283,8 +283,8 @@ build/programs/clickhouse local --path /tmp/tensors \
 
 This build is enough for the classifier. To run Granite with the
 [`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run),
-also enable Parquet and RocksDB in ClickHouse. The initial `clickhouse-llm load` reads Parquet
-files, and the `models` table uses `EmbeddedRocksDB`. The separate `load-tensors` command reads
+also enable Parquet in ClickHouse. The initial `clickhouse-llm load` reads temporary Parquet
+files. The separate `load-tensors` command reads
 the weights in `RowBinary` format and the graph as `RawBLOB`.
 
 ## Conclusion
