@@ -12,7 +12,7 @@ mermaid: true
 > [Building it](#building-it).
 
 ClickHouse has no tensors. It can store a matrix as nested arrays, but it doesn't check the shape and can't
-multiply matrices without a join. I added a type and a few functions, enough to
+multiply matrices without a join. I added a type, a few functions, and the operators `+` and `*`, enough to
 [run a language model]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}). [Tensor Engine]({% post_url 2026-12-23-a-tensor-engine-for-databases %}) does the computation.
 
 ## The type
@@ -64,9 +64,9 @@ ALTER TABLE t MODIFY COLUMN embedding Tensor(Float32, [768]);
 
 A tensor can't be part of a sorting key.
 
-## The functions
+## Functions and operators
 
-| function | arguments | result |
+| | arguments | result |
 |---|---|---|
 | `matmul(a, b)` | a vector or matrix, and a matrix, with fixed shapes | their product, a `Tensor` |
 | `a + b`, `a * b` | two tensors, or a tensor and a number | the sum or the product, element by element |
@@ -99,7 +99,7 @@ FROM inference_data;
 
 ## Expressions of tensors
 
-The functions can be nested. This is a linear classifier, which gives each class a probability:
+Functions and operators can be combined. This is a linear classifier, which gives each class a probability:
 
 ```sql
 WITH
@@ -117,7 +117,7 @@ ORDER BY id;
 └────┴────────────────────────┘
 ```
 
-ClickHouse doesn't call three functions here. It turns the expression into one graph, and Tensor Engine computes the
+ClickHouse doesn't compute the three operations one by one. It turns the expression into one graph, and Tensor Engine computes the
 graph for many rows at once. The results of `matmul` and `+` never become ClickHouse columns.
 
 ## A graph of tensor operations
