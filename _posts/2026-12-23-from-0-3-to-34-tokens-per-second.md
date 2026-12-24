@@ -69,7 +69,7 @@ None of this is in a released ClickHouse. It's in [my fork]({% post_url 2026-12-
 ## The details
 
 1. [Adding tensors to ClickHouse]({% post_url 2026-12-23-adding-tensors-to-clickhouse %}): the type, the functions, and how to run a graph of tensor operations
-2. [A tensor engine for databases]({% post_url 2026-12-23-a-tensor-engine-for-databases %}): the API and the design of the library
+2. [A tensor engine for databases]({% post_url 2026-12-23-a-tensor-engine-for-databases %}): the graph language, the API and the design of the library
 3. {% include later.html slug="faster-matmul-with-avx2" text="A 4.7 times faster matmul with AVX2" %}: from 11 to 15 tokens per second
 4. {% include later.html slug="from-15-to-34-tokens-per-second" text="From 15 to 34 tokens per second" %}: an experiment with 8-bit weights, and fewer copies
 5. {% include later.html slug="int8-or-q8-0" text="Int8 or Q8_0?" %}: two ways to store 8-bit weights

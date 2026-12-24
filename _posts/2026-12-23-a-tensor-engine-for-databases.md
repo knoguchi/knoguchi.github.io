@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "A tensor engine for databases"
-description: "A tensor library in Rust that runs inside a database: its API, its crates, and why it exists."
+description: "A tensor library in Rust that runs inside a database: its graph language, its API, its crates, and why it exists."
 date: 2026-12-23 11:00:00 -0800
 tags: [rust, databases, tensors]
 mermaid: true
@@ -12,20 +12,67 @@ models inside a database. I wrote it to
 [run a language model in ClickHouse]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}), but it knows nothing about ClickHouse, SQL or tables. Any database
 that can call C can use it.
 
+## The graph language
+
+A computation is a graph of operators, written like LISP. This is a linear classifier:
+
+```lisp
+(graph
+  (shared weights Float32 (3 2))
+  (shared bias Float32 (2))
+  (per_row features Float32)
+  (let* ((scores (add (matmul features weights) bias)))
+    (output (softmax scores)
+            (top_k_indices scores 1))))
+```
+
+- **`shared`** and **`per_row`** declare the inputs, with a name, a type and a shape. A `shared` tensor is the same for
+  all rows, like the weights of a model. A `per_row` tensor is different in each row. `(3 2)` is a 3 × 2 matrix.
+  Without a shape, it comes from the data.
+- **`let*`** gives names to results, so that they can be used more than once. `softmax` and `top_k_indices` both use
+  `scores`, which is computed once. Each name can use the names before it.
+- **`output`** lists the results.
+
+For the features `[1, 2, 3]`, the weights `[[1, 0], [0, 1], [1, 1]]` and the bias `[2, 0]`:
+
+| expression | result |
+|---|---|
+| `(matmul features weights)` | `[4, 5]` |
+| `scores` = `(add ... bias)` | `[6, 5]` |
+| `(softmax scores)` | `[0.73, 0.27]` |
+| `(top_k_indices scores 1)` | `[0]` |
+
+### Operators
+
+There are 15 operators. `a`, `b` and `indices` are tensors: a name or another expression. The rest are plain numbers. Axes count from 0.
+
+| expression | result |
+|---|---|
+| `(matmul a b)` | matrix product |
+| `(add a b)` | `a + b`, element by element |
+| `(mul a b)` | `a × b`, element by element |
+| `(exp a)` | `e` to the power of each element |
+| `(sqrt a)` | square root of each element |
+| `(reciprocal a)` | `1 / a` for each element |
+| `(softmax a)` | probabilities along the last axis |
+| `(reduce_sum a axis)` | sum along an axis, whose size becomes 1 |
+| `(concat a b axis)` | `a` and `b` joined along an axis |
+| `(slice a axis start length)` | a part of an axis |
+| `(reshape a sizes...)` | the same elements in another shape |
+| `(transpose a axes...)` | the axes in another order |
+| `(gather a indices axis)` | the positions of an axis that `indices` lists |
+| `(top_k_values a k)` | the `k` largest elements along the last axis |
+| `(top_k_indices a k)` | their positions |
+
+`add` and `mul` also take a number: `(add scores 2.5)` adds 2.5 to every element. They repeat a dimension of size 1
+to fit the other operand, like NumPy.
+
+In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
+
 ## The API
 
-There are 15 operators:
-
-| kind | operators |
-|---|---|
-| matrix | `matmul` |
-| element by element | `add`, `mul`, `exp`, `sqrt`, `reciprocal` |
-| along an axis | `reduce_sum`, `softmax` |
-| shape | `reshape`, `transpose`, `slice`, `concat` |
-| selection | `gather`, `top_k_values`, `top_k_indices` |
-
-A database calls it through a C API. It can multiply directly, or run a model, which is a graph of any of these
-operators:
+A database calls the engine through a C API. It can multiply directly, or run a model, which is a graph in this
+language:
 
 | function | what it does |
 |---|---|
@@ -91,7 +138,7 @@ the database's memory and doesn't copy it.
 
 ### tensor-ir
 
-The graph. It reads the text format, checks the types, and works out the shape of every value from the shapes
+The graph. It reads the [graph language](#the-graph-language), checks the types, and works out the shape of every value from the shapes
 of the inputs.
 
 ### tensor-backend-cpu

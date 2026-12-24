@@ -174,59 +174,20 @@ INSERT INTO graphs VALUES ('classifier', '
             (top_k_indices scores 1))))');
 ```
 
-### The graph format
+`shared` tensors are the constants, and `per_row` tensors come from the query. `let*` names `scores`, because two
+operators use it. The language is Tensor Engine's, and [its reference]({% post_url 2026-12-23-a-tensor-engine-for-databases %}#the-graph-language) has all the
+operators. ClickHouse passes the text on without reading it.
 
-A graph is written like LISP: `(operator operands... parameters...)`. It has three parts.
+ClickHouse's part is to supply the tensors, in the order in which the graph declares them:
 
-**Inputs** have a name, a type and a shape:
-
-- **`shared`** is a constant tensor, the same for all rows. The first one is `position` 0 in the weights table, the
-  second one is `position` 1, and so on.
-- **`per_row`** is an argument of `tensor_run`, in the order of the arguments.
-- `(3 2)` is the shape, here a 3 × 2 matrix. Without it, the shape comes from the data.
-
-**`let*`** gives names to results, so that they can be used more than once. `softmax` and `top_k_indices` both use
-`scores`, which is computed once. Each name can use the names before it.
-
-**`output`** lists the results. Each one becomes an element of the result tuple.
-
-For a row with the features `[1, 2, 3]`:
-
-| expression | result |
+| in the graph | in ClickHouse |
 |---|---|
-| `(matmul features weights)` | `[4,5]` |
-| `scores` = `(add ... bias)` | `[6,5]` |
-| `(softmax scores)` | `[0.73,0.27]` |
-| `(top_k_indices scores 1)` | `[0]` |
+| first `shared`: `weights` | the row with `position` 0 |
+| second `shared`: `bias` | the row with `position` 1 |
+| first `per_row`: `features` | the first argument after the table name |
+| `output` | the elements of the result tuple |
 
-### Operators
-
-`a`, `b` and `indices` are tensors: a name or another expression. The rest are plain numbers. Axes count from 0.
-
-| expression | result |
-|---|---|
-| `(matmul a b)` | matrix product |
-| `(add a b)` | `a + b`, element by element |
-| `(mul a b)` | `a × b`, element by element |
-| `(exp a)` | `e` to the power of each element |
-| `(sqrt a)` | square root of each element |
-| `(reciprocal a)` | `1 / a` for each element |
-| `(softmax a)` | probabilities along the last axis |
-| `(reduce_sum a axis)` | sum along an axis, whose size becomes 1 |
-| `(concat a b axis)` | `a` and `b` joined along an axis |
-| `(slice a axis start length)` | a part of an axis |
-| `(reshape a sizes...)` | the same elements in another shape |
-| `(transpose a axes...)` | the axes in another order |
-| `(gather a indices axis)` | the positions of an axis that `indices` lists |
-| `(top_k_values a k)` | the `k` largest elements along the last axis |
-| `(top_k_indices a k)` | their positions |
-
-`add` and `mul` also take a number: `(add scores 2.5)` adds 2.5 to every element. They repeat a dimension of size 1
-to fit the other operand, like NumPy.
-
-In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
-
-### The query
+Now the query:
 
 ```sql
 WITH
