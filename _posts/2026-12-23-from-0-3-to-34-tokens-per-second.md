@@ -105,7 +105,7 @@ This time I copied the bytes straight into ClickHouse. The file uses llama.cpp's
 
 ```rust
 struct Q8Block {
-    scale: [u8; 2],    // a 16-bit float
+    scale: [u8; 2],    // raw bytes of an FP16 scale
     values: [i8; 32],
 }
 ```
@@ -170,6 +170,17 @@ The 0.15 seconds I reported for llama.cpp in the first post timed a whole answer
 Tensor Engine ran on one CPU thread with the weights already in memory. Pure SQL used ClickHouse's
 defaults, about two threads on average. The matrix timings are separate. I called `matmul` from
 Rust with 8,192 vectors per batch and took the median of several runs.
+
+## Conclusion
+
+The biggest speedup came before I wrote a line of AVX2. Running all 24 layers in one step
+of the recursive CTE and keeping the weights in memory got Granite from 0.3 to 11 tokens
+per second.
+
+AVX2 paid off when 100,000 vectors shared one matrix. Generating one token, I used each
+weight once. Keeping the weights in 8 bits got me from 15 to 26 tokens per second. Moving
+less data and reading it faster got me to 34. Doing the multiplication in 8 bits gave me
+the last three tokens per second.
 
 The question that got me started took one `SELECT`. It still does. Where did the SQL for all
 24 layers go? [Into a row of a table.]({% post_url 2026-12-23-adding-tensors-to-clickhouse %})

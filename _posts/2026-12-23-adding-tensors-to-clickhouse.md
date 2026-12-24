@@ -104,26 +104,15 @@ ClickHouse would inline it twice. In a graph I can give the scores a name and us
 With thousands of operations, writing one nested SQL expression would be awkward anyway.
 I let `tensor_run` take the graph directly.
 
-```mermaid
-flowchart TB
-    G[("table: graph")] -->|"which operations"| run
-    W[("table: weights")] -->|"constant tensors"| run
-    Q["row of the query"] -->|"input tensors"| run
-
-    subgraph run["tensor_run, computed by Tensor Engine"]
-        direction LR
-        A["matmul"] -->|tensor| B["add"]
-        B -->|tensor| C["softmax"]
-        B -->|"the same tensor"| D["top_k_indices"]
-    end
-
-    run -->|"output tensors"| R["row of the result"]
-
-    classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
-    classDef io fill:#e8f5e9,stroke:#43a047,color:#1b5e20
-    class A,B,C,D compute
-    class G,W,Q,R io
-```
+<figure class="tensor-figure classifier">
+  <div>matmul([1, 2, 3], weights) + bias</div>
+  <div class="scores">scores = <b>[6, 5]</b></div>
+  <div class="branches">
+    <div>softmax<span>[0.73, 0.27]</span><small>Probabilities</small></div>
+    <div>top_k_indices<span>[0]</span><small>Winning class</small></div>
+  </div>
+  <figcaption>Tensor Engine computes the scores once and uses them twice.</figcaption>
+</figure>
 
 `tensor_run` takes the graph as text, the name of the weights table and the inputs for each row.
 The weights and bias have different shapes, so I left the shape out of `Tensor(Float32)`.
@@ -138,7 +127,7 @@ INSERT INTO classifier VALUES
     (1, ([2], [2, 0]));                 -- bias
 ```
 
-Here is the entire computation in one `INSERT`.
+I borrowed S-expressions from Lisp to describe the graph. Here is the entire computation in one `INSERT`.
 
 ```sql
 CREATE TABLE graphs (name String, graph String)
@@ -213,6 +202,24 @@ Attention, rotary embeddings, SiLU and the mixture of experts are built from the
 | Steps per generated token | 25 | 1 |
 | KV cache | Rows carried through each layer | One tensor carried to the next token |
 
+In [the original loop]({% post_url 2026-12-06-i-asked-clickhouse-for-the-capital-of-japan %}#the-loop-is-a-recursive-cte),
+the recursive CTE had to ask which layer came next. Now it only has to ask whether to generate
+another token.
+
+```mermaid
+flowchart TD
+    P["prompt tokens<br/>empty KV cache"] --> S{"under 32 tokens<br/>and not end of text?"}
+    S -->|"yes"| T["tensor_run<br/>all 24 layers + output head"]
+    T --> N["emit one row<br/>next token + longer KV cache"]
+    N --> S
+    S -->|"no"| END["recursion ends"]
+
+    classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
+    classDef io fill:#e8f5e9,stroke:#43a047,color:#1b5e20
+    class T,N compute
+    class P,END io
+```
+
 The first call reads the whole prompt. Each later call gets one token and the cache returned
 by the previous call. Here's the shortened query.
 
@@ -234,21 +241,6 @@ r AS
     )
 )
 SELECT groupArray(toks[1]) FROM r WHERE made > 0
-```
-
-```mermaid
-flowchart LR
-    R["row of r<br/>tokens, cache"] --> T["tensor_run<br/>all 24 layers + output head"]
-    W[("weights table")] -. "loaded once" .-> C["weight cache"]
-    G[("graph")] --> T
-    C --> T
-    T --> N["next row of r<br/>1 token, longer cache"]
-    N -->|"until 32 tokens<br/>or a stop token"| R
-
-    classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
-    classDef io fill:#e8f5e9,stroke:#43a047,color:#1b5e20
-    class T,C compute
-    class R,N,W,G io
 ```
 
 There are two caches here. The KV cache grows as the answer gets longer and belongs to
@@ -289,8 +281,22 @@ build/programs/clickhouse local --path /tmp/tensors \
     --allow_experimental_tensor_type 1
 ```
 
-The code is in the
-[`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run). Its
-loader needs Parquet and RocksDB, which the small build above leaves out.
+This build is enough for the classifier. To run Granite with the
+[`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run),
+also enable Parquet and RocksDB in ClickHouse. The initial `clickhouse-llm load` reads Parquet
+files, and the `models` table uses `EmbeddedRocksDB`. The separate `load-tensors` command reads
+the weights in `RowBinary` format and the graph as `RawBLOB`.
+
+## Conclusion
+
+I started with a fairly small change to the schema. A matrix that used to take a whole
+table could now fit in one column of one row.
+
+Then the computation fit in a row too. The little classifier and Granite both run with
+`tensor_run`. For the classifier I wrote the graph by hand. For Granite I had Python
+write 2,497 lines of it. Either way, ClickHouse sees one function call.
+
+The loop is still SQL. It got simpler because the only question left for the recursive
+CTE is whether to make another token.
 
 Next I had to decide [what the database should do and what to leave to the library]({% post_url 2026-12-23-a-tensor-engine-for-databases %}).

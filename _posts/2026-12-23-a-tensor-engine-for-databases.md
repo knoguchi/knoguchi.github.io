@@ -119,9 +119,12 @@ In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
 I ran into the same question again with [8-bit weights]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#results).
 How much of the computation belongs in the engine, and how much can I write in the graph?
 
-To get 37 tokens per second I had taught ClickHouse to store Q8_0 blocks straight from a GGUF
-file. I had also taught `matmul` where to find the scale in each block. ClickHouse already
-has an 8-bit integer type, `Int8`. What if I used that instead?
+At 34 tokens per second I was already storing the weights in Q8_0. I still converted
+them to `Float32` to multiply them. What got me [from 34 to 37 tokens per second]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#from-34-to-37-with-integer-multiplication)
+was rounding the input to 8 bits too, so the CPU could multiply `Int8 × Int8`.
+
+Could I keep that multiplication and drop the special block format? ClickHouse already
+has an 8-bit integer type, `Int8`. I tried both formats with the same model.
 
 | | Q8_0 | `Int8` |
 |---|---:|---:|
@@ -131,7 +134,7 @@ has an 8-bit integer type, `Int8`. What if I used that instead?
 
 The time per token is relative to Q8_0. Plain `Int8` took 2% longer and made a smaller table.
 
-### One scale or many
+### How many weights share a scale?
 
 Both store a weight as an integer from -127 to 127 times a scale. The difference is how many weights share
 a scale.
@@ -139,7 +142,7 @@ a scale.
 | | Q8_0 | `Int8` |
 |---|---|---|
 | a scale for | 32 weights | all weights of one output, 1024 in most matrices |
-| the scale is | inside the block | a separate `Float32` tensor |
+| weight scale | `Float16` inside the block | a separate `Float32` tensor |
 | bits per weight | 8.5 | 8.03 |
 | order | by column | by row, like every other tensor |
 | shape | rows in multiples of 32 | any |
@@ -161,12 +164,24 @@ one more input of the graph.
   (output (mul (matmul x weights) scales)))
 ```
 
-`matmul` multiplies `Float32` by `Int8`, and `mul` applies one scale to each output. Each column has
-one scale, so I can apply it once, after summing the products.
+Where's the second `Int8`? I said I was multiplying two 8-bit integers, but `x` is still
+`Float32` in the graph.
 
-Both loops round the input to 8 bits and multiply integers. The Q8_0 loop reads columns
-and computes a dot product for each. The `Int8` loop reads rows and updates many outputs
-at once. Which wins depends on the shape.
+The [CPU implementation](https://github.com/knoguchi/tensor-engine/commit/037c6ff097783fa9abac573518321541dc922134)
+rounds `x` to 8 bits inside `matmul`. That gives me two sets of scales.
+
+- **Inputs.** Every 32 numbers in `x` share a scale. For each block, `matmul` multiplies
+  8-bit integers, adds the products as integers, then converts the sum to `Float32` and
+  applies the input scale.
+- **Weights.** Every column of `weights` has one scale. It's the same for all the blocks
+  in that column, so I can wait until `matmul` has added them all up. That's the `mul`
+  in the graph.
+
+With Q8_0 the weight scale changes every 32 numbers too. Each block needs both scales
+before its contribution can be added to the next one.
+
+The Q8_0 loop reads columns and computes a dot product for each. The `Int8` loop reads
+rows and updates many outputs at once. Which wins depends on the shape.
 
 The time of `matmul`, relative to `Float32`:
 
@@ -195,13 +210,21 @@ Here is one of the answers that changed. Both versions agree on the capital of J
 > **Int8:** The capital of Japan is Tokyo. It's the largest city in Japan and has been the capital since 1868,
 > when the Meiji Restoration transformed the country from a feudal state to a modern nation.
 
-I picked `Tensor(Int8)`. It works with any shape, takes less space and keeps the scale
-in the graph. Q8_0 stays an experiment. These ten questions tell me how often the wording
-changed on this small test. They don't tell me which model gives better answers.
+These ten questions tell me how often the wording changed on this small test.
+They don't tell me which version gives better answers.
+
+## Conclusion
+
+I started by timing a matrix multiplication. PyTorch and Tensor Engine finished within
+0.05 seconds of each other. When I timed the trip from one ClickHouse table to another,
+the gap grew to 0.95 seconds. The C API lets Tensor Engine read the input right
+where ClickHouse keeps it and write the result straight into a ClickHouse column.
+
+Even the graph language helped keep the database simple. With one scale per column,
+applying the scales takes one `mul` in the graph. I picked `Tensor(Int8)`. It works with any shape,
+takes less space and ran within 2% of Q8_0 on Granite. Q8_0 stays an experiment.
 
 The [code and specifications](https://github.com/knoguchi/tensor-engine) are on GitHub.
-
-## What to split across machines
 
 In [the first post]({% post_url 2026-12-06-i-asked-clickhouse-for-the-capital-of-japan %}#conclusion)
 I wondered about splitting the weights across machines by layer or by expert. The weights
