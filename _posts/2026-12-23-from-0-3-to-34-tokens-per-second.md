@@ -39,17 +39,17 @@ The tensor version and the pure SQL version match, token for token.
 
 The last three columns are Tensor Engine:
 
-| | pure SQL | without AVX2, `Float32` weights | AVX2, `Float32` weights | AVX2, 8-bit weights |
+| | pure SQL | without AVX2, `Float32` weights | AVX2, `Float32` weights | AVX2, Q8_0 weights |
 |---|---:|---:|---:|---:|
 | 100,000 vectors × one 768 × 256 matrix | 15 s | 1.1 s | **0.24 s** | 0.44 s |
 | language model, after the first token | 0.3 tok/s | 11 tok/s | 15 tok/s | **34 tok/s** |
 | language model, 32 tokens | 139 s | 5.6 s | 4.1 s | 1.9 s |
 
-The 8-bit weights are {% include later.html slug="from-15-to-34-tokens-per-second" text="an experiment" %} with the format of llama.cpp.
+Q8_0 is {% include later.html slug="from-15-to-34-tokens-per-second" text="llama.cpp's 8-bit format" %}.
 
-They make the language model faster, but the 100,000 vectors slower. For every token, the language model reads far
-more weights than fit in the CPU cache, and 8-bit weights are a quarter of the size. The 768 × 256 matrix fits in
-the cache, so a smaller one doesn't help, and converting the 8-bit numbers to `Float32` takes extra time.
+It makes the language model faster, but the 100,000 vectors slower. For every token, the language model reads far
+more weights than fit in the CPU cache, and Q8_0 weights are about a quarter of the size. The 768 × 256 matrix fits
+in the cache, so a smaller one doesn't help, and converting the 8-bit numbers to `Float32` takes extra time.
 
 ### How I measured
 
