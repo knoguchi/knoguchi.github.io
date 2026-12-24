@@ -119,11 +119,11 @@ In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
 
 ## Does a database need a new 8-bit type?
 
-I ran into the same question again with [8-bit weights]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#results).
+I ran into the same question again with [8-bit weights]({% post_url 2026-12-23-from-0-3-to-37-tokens-per-second %}#results).
 How much of the computation belongs in the engine, and how much can I write in the graph?
 
 At 34 tokens per second I was already storing the weights in Q8_0. I still converted
-them to `Float32` to multiply them. What got me [from 34 to 37 tokens per second]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#from-34-to-37-with-integer-multiplication)
+them to `Float32` to multiply them. What got me [from 34 to 37 tokens per second]({% post_url 2026-12-23-from-0-3-to-37-tokens-per-second %}#from-34-to-37-with-integer-multiplication)
 was rounding the input to 8 bits too, so the CPU could multiply `Int8 × Int8`.
 
 Could I keep that multiplication and drop the special block format? ClickHouse already

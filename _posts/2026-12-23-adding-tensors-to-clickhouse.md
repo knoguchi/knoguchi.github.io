@@ -170,7 +170,7 @@ Granite's last layer also picks a winner. It scores every token in the vocabular
 The graph for the whole model takes **one row** of 2,497 lines, 106 KB. Its 242 weight tensors
 take 242 rows.
 
-Here's the `Float32` version from [the speed tests]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#results).
+Here's the `Float32` version from [the speed tests]({% post_url 2026-12-23-from-0-3-to-37-tokens-per-second %}#results).
 
 The weights come from a [GGUF file](https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF),
 converted from 8-bit to `Float32`, one row per tensor. The graph isn't in that file: GGUF has the weights and
