@@ -121,36 +121,36 @@ The code is five Rust crates:
 
 ```mermaid
 flowchart TD
-    API["tensor-api"] --> RT["tensor-runtime"]
-    RT --> IR["tensor-ir"]
-    RT --> CPU["tensor-backend-cpu"]
-    IR --> CORE["tensor-core"]
+    API["tensor-engine"] --> RT["tensor-engine-runtime"]
+    RT --> IR["tensor-engine-ir"]
+    RT --> CPU["tensor-engine-cpu"]
+    IR --> CORE["tensor-engine-core"]
     CPU --> CORE
 
     classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
     class API,RT,IR,CPU,CORE compute
 ```
 
-### tensor-core
+### tensor-engine-core
 
 The types that the other crates share: element types, shapes, errors, and batches of rows. A batch points to
 the database's memory and doesn't copy it.
 
-### tensor-ir
+### tensor-engine-ir
 
 The graph. It reads the [graph language](#the-graph-language), checks the types, and works out the shape of every value from the shapes
 of the inputs.
 
-### tensor-backend-cpu
+### tensor-engine-cpu
 
 The 15 operators for the CPU, including the AVX2 `matmul`. A GPU backend would be another crate next to it.
 
-### tensor-runtime
+### tensor-engine-runtime
 
 Runs a graph: it calls the backend for one operator after another and frees each intermediate result after its
 last use.
 
-### tensor-api
+### tensor-engine
 
 The [C API](#the-api). It's a thin layer over the other crates that turns pointers into batches,
 and errors and panics into error codes.
