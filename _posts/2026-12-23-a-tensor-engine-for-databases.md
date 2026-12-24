@@ -1,50 +1,93 @@
 ---
 layout: post
 title: "A tensor engine for databases"
-description: "A tensor library in Rust that runs inside a database: its graph language, its API, its crates, and why it exists."
+description: "A matrix multiply took 0.24 seconds in Tensor Engine and 0.29 in PyTorch. Starting and ending in a ClickHouse table changed the comparison."
 date: 2026-12-23 11:00:00 -0800
-tags: [rust, databases, tensors]
-mermaid: true
+tags: [rust, databases, tensors, clickhouse, llm]
 ---
 
-[Tensor Engine](https://github.com/knoguchi/tensor-engine) is a Rust library that multiplies matrices and runs
-models inside a database. I wrote it to
-[run a language model in ClickHouse]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}), but it knows nothing about ClickHouse, SQL or tables. Any database
-that can call C can use it.
+Why write a matrix library when I could use PyTorch? I timed both ways of multiplying
+100,000 vectors by a 768 × 256 matrix on one CPU thread. Then I changed where I started
+and stopped the clock.
+
+| | multiply | table to table |
+|---|---:|---:|
+| Tensor Engine in ClickHouse | 0.24 s | 0.45 s |
+| PyTorch 2.16 | 0.29 s | 1.4 s |
+| TensorFlow 2.22 | 0.26 s | 1.8 s |
+| ONNX Runtime 1.32 | 0.31 s | 0.8 s |
+
+For the first column the inputs were already in memory. For the second I started with a
+ClickHouse table and wrote the results back to a table. The gap between PyTorch and
+Tensor Engine went from 0.05 seconds to almost a second.
+
+That second column is the one I care about when I write a `SELECT`. How much work does
+it take to get the data into the library and the answer back out?
+
+## The database owns the memory
+
+I wrote [Tensor Engine](https://github.com/knoguchi/tensor-engine) in Rust. It knows nothing
+about ClickHouse, SQL or tables. Through a C API the database hands it a batch of rows,
+a shape and an element type. The batch points at the database's own memory.
+
+Reading the input in place is easy enough. To write straight into a result column,
+ClickHouse has to allocate it first. How big should it be?
+
+In [the classifier]({% post_url 2026-12-23-adding-tensors-to-clickhouse %}), each input has
+three numbers and the matrix has three rows and two columns. The result has two numbers
+per row. You can work that out without seeing a single number in the table. So can the
+query planner.
+
+| in SQL | when | in Tensor Engine |
+|---|---|---|
+| a `Tensor` column | | `te_batch`: element type, shape, and a pointer to the rows |
+| `matmul` | planning the query | `te_matmul_resolve` returns the type of the result |
+| | running it | `te_matmul` |
+| `tensor_run` | planning the query | `te_model_load` reads the graph |
+| | running it | `te_model_resolve` returns the shapes, `te_model_execute` computes |
+
+For a fixed shape, `matmul` can reject a bad product at planning time. With `tensor_run`
+the input shapes can vary from row to row. ClickHouse loads the graph at planning time
+and asks for the output shapes once it has the inputs. Then it allocates the output
+and tells the engine where to write.
+
+## Who remembers the last token?
+
+A database can run a function on any thread, in any order, or twice. Suppose a call to
+`tensor_run` appended a token to a cache inside the engine. What would happen if ClickHouse
+ran the same call twice?
+
+I made the cache an argument and a result.
+
+```
+(next token, longer KV cache) = run(model, tokens, KV cache)
+```
+
+The model can stay loaded. The recursive CTE decides which cache to pass to the next call.
+That also explains why the graph language gets by without a loop. SQL already has one.
 
 ## The graph language
 
-A computation is a graph of operators, written like LISP. This is a linear classifier:
+It took 15 operators to write Granite. There's no operator for a feed-forward network,
+or even for the little function `silu` in [the original SQL]({% post_url 2026-12-06-i-asked-clickhouse-for-the-capital-of-japan %}#the-ffn-is-a-group-by).
 
-```lisp
-(graph
-  (shared weights Float32 (3 2))
-  (shared bias Float32 (2))
-  (per_row features Float32)
-  (let* ((scores (add (matmul features weights) bias)))
-    (output (softmax scores)
-            (top_k_indices scores 1))))
+```sql
+CREATE FUNCTION silu AS (x) -> x / (1 + exp(-x));
 ```
 
-- **`shared`** and **`per_row`** declare the inputs, with a name, a type and a shape. A `shared` tensor is the same for
-  all rows, like the weights of a model. A `per_row` tensor is different in each row. `(3 2)` is a 3 × 2 matrix.
-  Without a shape, it comes from the data.
-- **`let*`** gives names to results, so that they can be used more than once. `softmax` and `top_k_indices` both use
-  `scores`, which is computed once. Each name can use the names before it.
-- **`output`** lists the results.
+Here it is in the graph language. Read from the inside out, starting with `x` times −1.
 
-For the features `[1, 2, 3]`, the weights `[[1, 0], [0, 1], [1, 1]]` and the bias `[2, 0]`:
+```lisp
+(mul x (reciprocal (add (exp (mul x -1)) 1)))
+```
 
-| expression | result |
-|---|---|
-| `(matmul features weights)` | `[4, 5]` |
-| `scores` = `(add ... bias)` | `[6, 5]` |
-| `(softmax scores)` | `[0.73, 0.27]` |
-| `(top_k_indices scores 1)` | `[0]` |
+The same expression works on a whole batch. A name introduced by `let*` lets several
+operators share a result. The runtime frees it after the last one has used it.
 
-### Operators
+<details markdown="1">
+<summary>All 15 operators</summary>
 
-There are 15 operators. `a`, `b` and `indices` are tensors: a name or another expression. The rest are plain numbers. Axes count from 0.
+Axes count from zero.
 
 | expression | result |
 |---|---|
@@ -69,156 +112,101 @@ to fit the other operand, like NumPy.
 
 In `reshape`, `(size 0)` keeps the size of axis 0, and `_` is whatever is left.
 
-## The API
+</details>
 
-A database calls the engine through a C API. It can multiply directly, or run a model, which is a graph in this
-language:
+## Does a database need a new 8-bit type?
 
-| function | what it does |
-|---|---|
-| `te_matmul_resolve` | returns the type and size of a product |
-| `te_matmul` | multiplies |
-| `te_model_load` | prepares a graph, with weights that stay in the database's memory |
-| `te_model_resolve` | returns the types and sizes of the outputs |
-| `te_model_execute` | runs the model |
-| `te_model_release` | frees the model |
+I ran into the same question again with [8-bit weights]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#results).
+How much of the computation belongs in the engine, and how much can I write in the graph?
 
-The database passes many rows in one call, so 100,000 vectors times one matrix is a single large
-multiplication. A call has three steps:
+To get 37 tokens per second I had taught ClickHouse to store Q8_0 blocks straight from a GGUF
+file. I had also taught `matmul` where to find the scale in each block. ClickHouse already
+has an 8-bit integer type, `Int8`. What if I used that instead?
 
-1. The database asks for the type and size of the result (`resolve`).
-2. The database allocates the memory.
-3. The engine computes the result into it (`execute`).
-
-The query planner uses step 1 alone, so a wrong shape fails before the query starts.
-
-A call keeps no state, because a database may run a function on any thread, in any order, or twice. The KV
-cache of a language model is an input and an output:
-
-```
-(result, new state) = run(model, input, old state)
-```
-
-## How ClickHouse calls it
-
-ClickHouse got a [`Tensor` type and two functions]({% post_url 2026-12-23-adding-tensors-to-clickhouse %}). The type stores the data, and the functions call
-the C API, first while planning the query and then
-while running it:
-
-| in SQL | when | in Tensor Engine |
-|---|---|---|
-| a `Tensor` column | | `te_batch`: element type, shape, and a pointer to the rows |
-| `matmul` | planning the query | `te_matmul_resolve` returns the type of the result |
-| | running it | `te_matmul` |
-| `tensor_run` | planning the query | `te_model_load` reads the graph |
-| | running it | `te_model_resolve` returns the shapes, `te_model_execute` computes |
-
-Only `matmul` has a SQL function of its own. The other 14 operators are used inside a graph.
-
-## Crates
-
-The code is five Rust crates:
-
-```mermaid
-flowchart TD
-    API["tensor-engine"] --> RT["tensor-engine-runtime"]
-    RT --> IR["tensor-engine-ir"]
-    RT --> CPU["tensor-engine-cpu"]
-    IR --> CORE["tensor-engine-core"]
-    CPU --> CORE
-
-    classDef compute fill:#e3f2fd,stroke:#1e88e5,color:#0d47a1
-    class API,RT,IR,CPU,CORE compute
-```
-
-### tensor-engine-core
-
-The types that the other crates share: element types, shapes, errors, and batches of rows. A batch points to
-the database's memory and doesn't copy it.
-
-### tensor-engine-ir
-
-The graph. It reads the [graph language](#the-graph-language), checks the types, and works out the shape of every value from the shapes
-of the inputs.
-
-### tensor-engine-cpu
-
-The 15 operators for the CPU, including the AVX2 `matmul`. A GPU backend would be another crate next to it.
-
-### tensor-engine-runtime
-
-Runs a graph: it calls the backend for one operator after another and frees each intermediate result after its
-last use.
-
-### tensor-engine
-
-The [C API](#the-api). It's a thin layer over the other crates that turns pointers into batches,
-and errors and panics into error codes.
-
-## The math
-
-Linear algebra needs types and basic operators:
-
-| | Tensor Engine | PyTorch | TensorFlow |
-|---|---|---|---|
-| **Types** | | | |
-| scalars, vectors, matrices, tensors | up to 8 dimensions | yes | yes |
-| real numbers | yes | yes | yes |
-| integers | planned | yes | yes |
-| complex numbers | no | yes | yes |
-| **Basic operators** | | | |
-| sum, scalar multiple | yes | yes | yes |
-| matrix product | yes | yes | yes |
-| transpose | yes | yes | yes |
-| elementwise product, exp, square root | yes | yes | yes |
-| elementwise comparison: `>`, `<`, `=` | no | yes | yes |
-
-The rest is a library on top of them:
-
-| | Tensor Engine | PyTorch | TensorFlow |
-|---|---|---|---|
-| dot product, norm | a few operators | yes | yes |
-| determinant, inverse | no | yes | yes |
-| linear systems, least squares | no | yes | yes |
-| LU, QR, Cholesky | no | yes | yes |
-| eigenvalues, eigenvectors, SVD | no | yes | yes |
-
-Most of these algorithms also need loops and conditions, such as "repeat until the error is small enough",
-which a Tensor Engine graph doesn't have. Running a trained model needs none of them, so Tensor Engine
-started with the basics.
-
-## Implementation
-
-| | Tensor Engine | PyTorch | TensorFlow |
-|---|---|---|---|
-| `Float32`, `Float64` | yes | yes | yes |
-| 16-bit floats | no | yes | yes |
-| 8-bit weights | next | yes | yes |
-| AVX2 | yes | yes | yes |
-| several threads per call | next | yes | yes |
-| GPU | planned | yes | yes |
-| sparse matrices | planned | yes | yes |
-| several machines | planned | yes | yes |
-
-## Why another matrix library
-
-There are plenty of matrix libraries. This one is made to be integrated into a database, and aims for zero
-copy: it reads the rows where the database keeps them, and writes the result into the database's own
-memory.
-
-These are 100,000 vectors times a 768 × 256 matrix on one thread, with and without reading them from ClickHouse
-and writing the results back:
-
-| | multiply | table to table |
+| | Q8_0 | `Int8` |
 |---|---:|---:|
-| Tensor Engine in ClickHouse | 0.24 s | 0.45 s |
-| PyTorch 2.16 | 0.29 s | 1.4 s |
-| TensorFlow 2.22 | 0.26 s | 1.8 s |
-| ONNX Runtime 1.32 | 0.31 s | 0.8 s |
+| time per token | 1.00 | 1.02 |
+| table | 1.27 GiB | **1.13 GiB** |
+| rounding error | **0.6%** | 0.9% |
 
-They all multiply at about the same speed. The difference is the copies. Inside the database, the frameworks
-would also bring their own threads and memory management, which the database already has.
+The time per token is relative to Q8_0. Plain `Int8` took 2% longer and made a smaller table.
 
-The code and the specifications are in the [repository](https://github.com/knoguchi/tensor-engine).
+### One scale or many
 
-Next: {% include later.html slug="faster-matmul-with-avx2" text="how `matmul` got 4.7 times faster" %}.
+Both store a weight as an integer from -127 to 127 times a scale. The difference is how many weights share
+a scale.
+
+| | Q8_0 | `Int8` |
+|---|---|---|
+| a scale for | 32 weights | all weights of one output, 1024 in most matrices |
+| the scale is | inside the block | a separate `Float32` tensor |
+| bits per weight | 8.5 | 8.03 |
+| order | by column | by row, like every other tensor |
+| shape | rows in multiples of 32 | any |
+
+The largest weight of a group becomes 127 or -127, and sets the step size for the whole group. In Q8_0, a
+large weight affects 31 others. In `Int8`, it affects a thousand. The 0.6% and 0.9% above measure the
+rounding error relative to the typical size of a weight, for the median matrix.
+
+### The scale moves into the graph
+
+A Q8_0 block is a special format, and `matmul` has to know it. With `Int8`, the scales become
+one more input of the graph.
+
+```lisp
+(graph
+  (shared weights Int8 (1024 1024))
+  (shared scales Float32 (1024))
+  (per_row x Float32)
+  (output (mul (matmul x weights) scales)))
+```
+
+`matmul` multiplies `Float32` by `Int8`, and `mul` applies one scale to each output. Each column has
+one scale, so I can apply it once, after summing the products.
+
+Both loops round the input to 8 bits and multiply integers. The Q8_0 loop reads columns
+and computes a dot product for each. The `Int8` loop reads rows and updates many outputs
+at once. Which wins depends on the shape.
+
+The time of `matmul`, relative to `Float32`:
+
+| | Q8_0 | `Int8` |
+|---|---:|---:|
+| 1 row × 1024×1024 | **0.37** | 0.39 |
+| 1 row × 1024×49152 | 0.36 | **0.30** |
+| 23 rows × 1024×1024 | **0.48** | 0.52 |
+| 50 rows × 1024×1024 | 0.70 | **0.54** |
+
+The wide matrix in the second row approximates the output layer, which scores the whole vocabulary.
+
+## I asked about Tokyo again
+
+The model file has its weights in Q8_0. The Q8_0 version uses them as they are, and the `Int8` version rounds
+them again. I asked both the same 10 questions, with up to 60 tokens per answer.
+
+- 5 answers are identical.
+- 5 answers use different words after 21 to 52 tokens.
+
+Here is one of the answers that changed. Both versions agree on the capital of Japan and even the year. Watch what happens after “has been”.
+
+> **Q8_0:** The capital of Japan is Tokyo. It's the largest city in Japan and has been the country's capital
+> since 1868. Tokyo is known for its rich history, culture, and technological advancements.
+>
+> **Int8:** The capital of Japan is Tokyo. It's the largest city in Japan and has been the capital since 1868,
+> when the Meiji Restoration transformed the country from a feudal state to a modern nation.
+
+I picked `Tensor(Int8)`. It works with any shape, takes less space and keeps the scale
+in the graph. Q8_0 stays an experiment. These ten questions tell me how often the wording
+changed on this small test. They don't tell me which model gives better answers.
+
+The [code and specifications](https://github.com/knoguchi/tensor-engine) are on GitHub.
+
+## What to split across machines
+
+In [the first post]({% post_url 2026-12-06-i-asked-clickhouse-for-the-capital-of-japan %}#conclusion)
+I wondered about splitting the weights across machines by layer or by expert. The weights
+stay the same for every question. The keys and values in the KV cache grow with every token.
+
+I plan to add GPU support and try splitting the key and value matrices across machines.
+For each new token, how much of the attention calculation can each machine do locally,
+and how much data will have to travel over the network?

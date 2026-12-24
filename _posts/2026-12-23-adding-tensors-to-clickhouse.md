@@ -1,41 +1,31 @@
 ---
 layout: post
 title: "Adding tensors to ClickHouse"
-description: "A Tensor type, matmul and tensor_run in a fork of ClickHouse, and how to run a graph of tensor operations in one call."
+description: "How a SQL expression becomes a graph, how the graph fits in a table, and why EXPLAIN could end up running a language model."
 date: 2026-12-23 10:00:00 -0800
 tags: [clickhouse, sql, tensors]
 mermaid: true
 ---
 
+When I [added Qwen3 to ClickHouse]({% post_url 2026-12-08-qwen3-30b-in-one-clickhouse-select %}),
+I put the number of layers, heads and experts in a row of the `models` table. The SQL still
+had to say what to do with them. Qwen3 needed an extra normalization, so I added a `LEFT JOIN`.
+
+This time I put the computation itself in a row. But what should a `Tensor` column do for
+someone who just wants to multiply two matrices? If I was going to add tensors to ClickHouse,
+I wanted an implementation I could submit upstream as a pull request. It had to make sense in an ordinary `SELECT`.
+
+Here's a model small enough to do by hand.
+
 > **This doesn't run on a released ClickHouse.** You have to build the
 > [`tensor-type` branch](https://github.com/knoguchi/ClickHouse/tree/tensor-type) of my fork. See
 > [Building it](#building-it).
 
-ClickHouse has no tensors. It can store a matrix as nested arrays, but it doesn't check the shape and can't
-multiply matrices without a join. I added a type, a few functions, and the operators `+` and `*`, enough to
-[run a language model]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}). [Tensor Engine]({% post_url 2026-12-23-a-tensor-engine-for-databases %}) does the computation.
+## A matrix in one row
 
-## The type
-
-```
-Tensor(T, [d1, d2, ..., dn])
-Tensor(T)
-```
-
-`Tensor(T, [d1, ..., dn])` is a dense array with `n` dimensions. All values of the column have the same shape.
-
-- `T` is the element type: `Float32` or `Float64`.
-- `d1, ..., dn` is the shape: the size of each dimension. They are positive `UInt64` constants, written in the
-  DDL as a part of the type. A vector has one dimension, and a matrix has two: rows and columns.
-- `n` is from 1 to 32 for storage. `matmul` takes 1 or 2 dimensions, and `tensor_run` up to 8.
-- A value takes `d1 × ... × dn × sizeof(T)` bytes in memory, at most 256 MiB.
-
-`Tensor(T)` leaves the shape out of the type, so every value has its own.
-
-- `T` is `Float32`, `Float64` or `UInt32`.
-- A value is stored as `Tuple(shape Array(UInt64), data Array(T))`, with the elements in row-major order.
-
-A `Tensor` is a column type like any other. A matrix is one value in one row:
+The model takes three numbers and gives a score to each of two classes. Its weights fit in a
+3 × 2 matrix. With nested arrays I could accidentally leave a number out of the last row.
+With `Tensor(Float32, [3, 2])` ClickHouse checks the shape on insert.
 
 ```sql
 SET allow_experimental_tensor_type = 1;
@@ -55,25 +45,7 @@ INSERT INTO inference_data VALUES (1, [1, 2, 3]), (2, [1, 5, 0]);
 INSERT INTO model VALUES (1, [[1, 0], [0, 1], [1, 1]], [2, 0]);
 ```
 
-Values are written as nested arrays, and an `INSERT` with the wrong shape fails. An existing array column can
-be converted:
-
-```sql
-ALTER TABLE t MODIFY COLUMN embedding Tensor(Float32, [768]);
-```
-
-A tensor can't be part of a sorting key.
-
-## Functions and operators
-
-| | arguments | result |
-|---|---|---|
-| `matmul(a, b)` | a vector or matrix, and a matrix, with fixed shapes | their product, a `Tensor` |
-| `a + b`, `a * b` | two tensors, or a tensor and a number | the sum or the product, element by element |
-| `softmax(a)` | a tensor | probabilities along the last axis |
-| `tensor_run(graph, 'table', inputs...)` | a graph of operations as text, the table with its constant tensors, and the inputs of each row | a tuple with one `Tensor` per output |
-
-`matmul` is enough for a linear model:
+For the first row, the columns of the matrix pick out `1 + 3` and `2 + 3`.
 
 ```sql
 SELECT id, matmul(features,
@@ -97,9 +69,10 @@ FROM inference_data;
 -- matmul of shapes [3] and [2, 1]  (ILLEGAL_TYPE_OF_ARGUMENT)
 ```
 
-## Expressions of tensors
+## Three operations, one graph
 
-Functions and operators can be combined. This is a linear classifier, which gives each class a probability:
+Add the bias `[2, 0]` to the first result, `[4, 5]`, and the scores become `[6, 5]`.
+`softmax` turns those scores into probabilities.
 
 ```sql
 WITH
@@ -117,19 +90,19 @@ ORDER BY id;
 └────┴────────────────────────┘
 ```
 
-ClickHouse doesn't compute the three operations one by one. It turns the expression into one graph, and Tensor Engine computes the
-graph for many rows at once. The results of `matmul` and `+` never become ClickHouse columns.
+Where does ClickHouse put the column of `[4, 5]` and `[1, 5]` from the first query?
+In this query it never makes that column. ClickHouse turns the expression into a graph.
+[Tensor Engine]({% post_url 2026-12-23-a-tensor-engine-for-databases %}) runs the graph for a batch
+of rows and writes just the probabilities back to ClickHouse.
 
 ## A graph of tensor operations
 
-An expression reads well for three operations. A language model has thousands, written by a script, not by
-someone typing SQL, and many results are used more than once. `tensor_run` takes such a graph as text. It's stored in
-two tables:
+Now I want the winning class as well. Both outputs use the same scores. In the first SQL
+implementation of Granite I went to some trouble to avoid referring to a CTE twice, because
+ClickHouse would inline it twice. In a graph I can give the scores a name and use them twice.
 
-- **The graph** says what to compute. It's a DAG of operators, stored as one text in one row.
-- **The weights** are the constant tensors of the graph, one row per tensor.
-
-For each row of the query, `tensor_run` sends the input tensors through the graph:
+With thousands of operations, writing one nested SQL expression would be awkward anyway.
+I let `tensor_run` take the graph directly.
 
 ```mermaid
 flowchart TB
@@ -152,21 +125,9 @@ flowchart TB
     class G,W,Q,R io
 ```
 
-A new graph is an `INSERT`, not new code. ClickHouse sees one function call, however large the graph is.
-
-## Example: the classifier as a graph
-
-This is the same classifier, written as a graph. It also picks the best class:
-
-```
-scores        = features × weights + bias
-probabilities = softmax(scores)
-class         = position of the largest score
-```
-
-It runs on the table `inference_data` from above, with 3 features per row, and has 2 classes.
-
-The weights and the bias are rows of a table, each written as its shape and its elements:
+`tensor_run` takes the graph as text, the name of the weights table and the inputs for each row.
+The weights and bias have different shapes, so I left the shape out of `Tensor(Float32)`.
+Each value carries its own shape and a flat array of elements in row-major order.
 
 ```sql
 CREATE TABLE classifier (position UInt32, tensor Tensor(Float32))
@@ -177,7 +138,7 @@ INSERT INTO classifier VALUES
     (1, ([2], [2, 0]));                 -- bias
 ```
 
-The formulas become a graph:
+Here is the entire computation in one `INSERT`.
 
 ```sql
 CREATE TABLE graphs (name String, graph String)
@@ -193,20 +154,10 @@ INSERT INTO graphs VALUES ('classifier', '
             (top_k_indices scores 1))))');
 ```
 
-`shared` tensors are the constants, and `per_row` tensors come from the query. `let*` names `scores`, because two
-operators use it. The language is Tensor Engine's, and [its reference]({% post_url 2026-12-23-a-tensor-engine-for-databases %}#the-graph-language) has all the
-operators. ClickHouse passes the text on without reading it.
-
-ClickHouse's part is to supply the tensors, in the order in which the graph declares them:
-
-| in the graph | in ClickHouse |
-|---|---|
-| first `shared`: `weights` | the row with `position` 0 |
-| second `shared`: `bias` | the row with `position` 1 |
-| first `per_row`: `features` | the first argument after the table name |
-| `output` | the elements of the result tuple |
-
-Now the query:
+`shared` takes the weights and bias from positions 0 and 1 in declaration order. `per_row`
+takes `features` from the query. `let*` computes `scores` once. The two expressions in `output`
+become the two elements of a tuple. Classes are numbered from zero. ClickHouse arrays start at one, so `out.2.data[1]`
+reads the first winning index, which can be zero.
 
 ```sql
 WITH
@@ -224,12 +175,13 @@ ORDER BY id;
 └────┴────────────────────────┴───────┘
 ```
 
-ClickHouse only reads the tables and passes the graph, the weights and the features on. `matmul`, `add`,
-`softmax` and `top_k_indices` run in Tensor Engine.
+## From two classes to 49,155 tokens
 
-## Example: a language model
+Granite's last layer also picks a winner. It scores every token in the vocabulary.
+The graph for the whole model takes **one row** of 2,497 lines, 106 KB. Its 242 weight tensors
+take 242 rows.
 
-[Granite]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}) works the same way, with 242 tensors of weights and a graph of 2,497 lines, or 106 KB.
+Here's the `Float32` version from [the speed tests]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}#results).
 
 The weights come from a [GGUF file](https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF),
 converted from 8-bit to `Float32`, one row per tensor. The graph isn't in that file: GGUF has the weights and
@@ -253,7 +205,16 @@ This is the normalization at the start of the first layer, and the first product
 
 Attention, rotary embeddings, SiLU and the mixture of experts are built from the same operators.
 
-One `tensor_run` makes one token. The KV cache is an argument and a result, so a recursive CTE can carry it. Shortened:
+## One trip through the loop
+
+| Granite | Pure SQL | With `tensor_run` |
+|---|---|---|
+| One step of the recursive CTE | One layer or the output head | All 24 layers and the output head |
+| Steps per generated token | 25 | 1 |
+| KV cache | Rows carried through each layer | One tensor carried to the next token |
+
+The first call reads the whole prompt. Each later call gets one token and the cache returned
+by the previous call. Here's the shortened query.
 
 ```sql
 WITH RECURSIVE
@@ -290,24 +251,25 @@ flowchart LR
     class R,N,W,G io
 ```
 
-The code is in the
-[`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run). Its
-loader needs Parquet and RocksDB, which the small build below leaves out.
+There are two caches here. The KV cache grows as the answer gets longer and belongs to
+this query. The weights can stay in memory across queries. `tensor_weight_cache_size` limits
+that second cache. Its key includes the checksums of the table parts, so a change to the
+weights takes effect on the next query.
 
-## The settings
+[Qwen3 30B fit on a machine with 30 GB of RAM]({% post_url 2026-12-08-qwen3-30b-in-one-clickhouse-select %})
+because the SQL query streamed the weights. The Granite speed tests here start with the weights
+in memory. They tell us how fast that case is.
 
-`allow_experimental_tensor_type` turns all this on. The server setting `tensor_weight_cache_size` limits the
-memory for the weights of `tensor_run`, which stay cached between queries. The cache key comes from the
-checksums of the table's parts, so after a change the next query reads the new weights.
+## Why EXPLAIN could run Granite
 
-## Problems on the way
+Try to explain a query that multiplies two constants and ClickHouse can do the multiplication
+while planning. That's constant folding. Now put the graph, the name of the weights table
+and a constant prompt in a call to `tensor_run`. As far as the planner is concerned, those
+are constants too. Asking for the plan could run the model.
 
-- **Constant folding.** ClickHouse runs functions of constants while planning, so `EXPLAIN` would have
-  run the model. `tensor_run` opts out.
-- **Mutations.** `ALTER TABLE ... UPDATE` runs in the background without your settings, and failed on
-  the experimental type. Mutations now always allow it.
-- **Views.** `CREATE VIEW` doesn't run subqueries, but `tensor_run` needs the graph to know its result
-  type. In a view, the graph has to be a literal.
+I disabled constant folding for `tensor_run`. The planner still needs to know how many
+outputs the graph has and their types. That matters for views. `CREATE VIEW` doesn't run
+subqueries, so in a view the graph has to be a literal.
 
 ## Building it
 
@@ -327,4 +289,8 @@ build/programs/clickhouse local --path /tmp/tensors \
     --allow_experimental_tensor_type 1
 ```
 
-Next: [the library that does the math]({% post_url 2026-12-23-a-tensor-engine-for-databases %}).
+The code is in the
+[`tensor-run` branch of clickhouse-llm](https://github.com/knoguchi/clickhouse-llm/tree/tensor-run). Its
+loader needs Parquet and RocksDB, which the small build above leaves out.
+
+Next I had to decide [what the database should do and what to leave to the library]({% post_url 2026-12-23-a-tensor-engine-for-databases %}).
