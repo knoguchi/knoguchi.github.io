@@ -12,7 +12,7 @@ mermaid: true
 > [Building it](#building-it).
 
 ClickHouse has no tensors. It can store a matrix as nested arrays, but it doesn't check the shape and can't
-multiply matrices without a join. I added one type and two functions, enough to
+multiply matrices without a join. I added a type and a few functions, enough to
 [run a language model]({% post_url 2026-12-23-from-0-3-to-34-tokens-per-second %}). [Tensor Engine]({% post_url 2026-12-23-a-tensor-engine-for-databases %}) does the computation.
 
 ## The type
@@ -43,11 +43,16 @@ SET allow_experimental_tensor_type = 1;
 CREATE TABLE inference_data (id UInt64, features Tensor(Float32, [3]))
 ENGINE = MergeTree ORDER BY id;
 
-CREATE TABLE model (version UInt32, weights Tensor(Float32, [3, 2]))
+CREATE TABLE model
+(
+    version UInt32,
+    weights Tensor(Float32, [3, 2]),
+    bias Tensor(Float32, [2])
+)
 ENGINE = MergeTree ORDER BY version;
 
 INSERT INTO inference_data VALUES (1, [1, 2, 3]), (2, [1, 5, 0]);
-INSERT INTO model VALUES (1, [[1, 0], [0, 1], [1, 1]]);
+INSERT INTO model VALUES (1, [[1, 0], [0, 1], [1, 1]], [2, 0]);
 ```
 
 Values are written as nested arrays, and an `INSERT` with the wrong shape fails. An existing array column can
@@ -64,6 +69,8 @@ A tensor can't be part of a sorting key.
 | function | arguments | result |
 |---|---|---|
 | `matmul(a, b)` | a vector or matrix, and a matrix, with fixed shapes | their product, a `Tensor` |
+| `a + b`, `a * b` | two tensors, or a tensor and a number | the sum or the product, element by element |
+| `softmax(a)` | a tensor | probabilities along the last axis |
 | `tensor_run(graph, 'table', inputs...)` | a graph of operations as text, the table with its constant tensors, and the inputs of each row | a tuple with one `Tensor` per output |
 
 `matmul` is enough for a linear model:
@@ -90,18 +97,33 @@ FROM inference_data;
 -- matmul of shapes [3] and [2, 1]  (ILLEGAL_TYPE_OF_ARGUMENT)
 ```
 
-`tensor_run` is for everything larger.
+## Expressions of tensors
+
+The functions can be nested. This is a linear classifier, which gives each class a probability:
+
+```sql
+WITH
+    (SELECT weights FROM model WHERE version = 1) AS weights,
+    (SELECT bias FROM model WHERE version = 1) AS bias
+SELECT id, softmax(matmul(features, weights) + bias) AS probabilities
+FROM inference_data
+ORDER BY id;
+```
+
+```
+┌─id─┬─probabilities──────────┐
+│  1 │ [0.7310586,0.26894143] │
+│  2 │ [0.11920292,0.880797]  │
+└────┴────────────────────────┘
+```
+
+ClickHouse doesn't call three functions here. It turns the expression into one graph, and Tensor Engine computes the
+graph for many rows at once. The results of `matmul` and `+` never become ClickHouse columns.
 
 ## A graph of tensor operations
 
-You might expect to combine tensor operations as nested SQL functions:
-
-```sql
-SELECT softmax(matmul(features, weights) + bias) FROM ...  -- not possible yet
-```
-
-That reads well for three operations. A language model has thousands, written by a script, not by
-someone typing SQL, and many results are used more than once. So the operations are a graph, stored in
+An expression reads well for three operations. A language model has thousands, written by a script, not by
+someone typing SQL, and many results are used more than once. `tensor_run` takes such a graph as text. It's stored in
 two tables:
 
 - **The graph** says what to compute. It's a DAG of operators, stored as one text in one row.
@@ -130,14 +152,11 @@ flowchart TB
     class G,W,Q,R io
 ```
 
-A new graph is an `INSERT`, not new code. ClickHouse sees one function call, however large the graph is, and
-the results between the operators never become ClickHouse columns.
+A new graph is an `INSERT`, not new code. ClickHouse sees one function call, however large the graph is.
 
-Nested functions could be added on top: ClickHouse would turn the expression into the same kind of graph.
+## Example: the classifier as a graph
 
-## Example: a linear classifier
-
-This graph computes a score per class, turns the scores into probabilities, and picks the best class:
+This is the same classifier, written as a graph. It also picks the best class:
 
 ```
 scores        = features × weights + bias
