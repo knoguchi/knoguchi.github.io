@@ -1,7 +1,7 @@
 ---
 layout: post
 title: "Adding tensors to ClickHouse"
-description: "A Tensor type, matmul and tensor_run in a fork of ClickHouse, and how a model is stored in tables."
+description: "A Tensor type, matmul and tensor_run in a fork of ClickHouse, and how a neural network is stored in tables."
 date: 2026-12-23 10:00:00 -0800
 tags: [clickhouse, sql, tensors]
 mermaid: true
@@ -64,7 +64,7 @@ A tensor can't be part of a sorting key.
 | function | arguments | result |
 |---|---|---|
 | `matmul(a, b)` | a vector or matrix, and a matrix, with fixed shapes | their product, a `Tensor` |
-| `tensor_run(graph, 'table', inputs...)` | a model as text, the table with its weights, and the inputs of each row | a tuple with one `Tensor` per output |
+| `tensor_run(graph, 'table', inputs...)` | a neural network as text, the table with its weights, and the inputs of each row | a tuple with one `Tensor` per output |
 
 `matmul` is enough for a linear model:
 
@@ -92,16 +92,16 @@ FROM inference_data;
 
 `tensor_run` is for everything larger.
 
-## A model is stored in tables
+## A neural network in two tables
 
-You might expect to write a model as nested SQL functions:
+You might expect to write a neural network as nested SQL functions:
 
 ```sql
 SELECT softmax(matmul(features, weights) + bias) FROM ...  -- not possible yet
 ```
 
 That reads well for three operators. A language model has thousands, written by a script, not by
-someone typing SQL. So a model has two parts, each in a table:
+someone typing SQL. So a network is stored as two parts, each in a table:
 
 - **The graph** says what to compute. It's a DAG of operators, stored as one text in one row.
 - **The weights** are the trained numbers, one row per tensor.
@@ -110,7 +110,7 @@ someone typing SQL. So a model has two parts, each in a table:
 
 ```mermaid
 flowchart LR
-    G[("graphs<br/>one text per model")] --> T["tensor_run"]
+    G[("graphs<br/>one text per network")] --> T["tensor_run"]
     W[("weights<br/>one row per tensor")] --> T
     F[("features<br/>one row per item")] --> T
     T --> E["Tensor Engine<br/>runs the operators"]
@@ -122,14 +122,14 @@ flowchart LR
     class G,W,F,R io
 ```
 
-A new model is an `INSERT`, not new code. ClickHouse sees one function call, however large the model is, and
+A new network is an `INSERT`, not new code. ClickHouse sees one function call, however large it is, and
 the results between the operators never become ClickHouse columns.
 
 Nested functions could be added on top: ClickHouse would turn the expression into the same kind of graph.
 
 ## Example: a linear classifier
 
-This model computes a score per class, turns the scores into probabilities, and picks the best class:
+This network computes a score per class, turns the scores into probabilities, and picks the best class:
 
 ```
 scores        = features × weights + bias
