@@ -37,13 +37,30 @@ The tensor version and the pure SQL version match, token for token.
 
 ## Results
 
-| | pure SQL | Tensor Engine | with AVX2 | 8-bit weights |
+| | pure SQL | Tensor Engine | AVX2, `Float32` weights | AVX2, 8-bit weights |
 |---|---:|---:|---:|---:|
-| 100,000 vectors × one 768 × 256 matrix | 15 s | 1.1 s | 0.24 s | |
+| 100,000 vectors × one 768 × 256 matrix | 15 s | 1.1 s | **0.24 s** | 0.44 s |
 | language model, after the first token | 0.3 tok/s | 11 tok/s | 15 tok/s | **34 tok/s** |
 | language model, 32 tokens | 139 s | 5.6 s | 4.1 s | 1.9 s |
 
 The 8-bit weights are {% include later.html slug="from-15-to-34-tokens-per-second" text="an experiment" %} with the format of llama.cpp.
+
+They make the language model faster, but the 100,000 vectors slower. For every token, the language model reads far
+more weights than fit in the CPU cache, and 8-bit weights are a quarter of the size. The 768 × 256 matrix fits in
+the cache, so a smaller one doesn't help, and converting the 8-bit numbers to `Float32` takes extra time.
+
+### How I measured
+
+Tensor Engine runs on one thread. The pure SQL language model uses ClickHouse's default settings, about two threads
+on average.
+
+- **100,000 vectors, pure SQL:** the vectors and the matrix are in tables. The query joins them and computes
+  `dotProduct` for each vector and each of the 256 columns, on one thread. The time is for the whole query.
+- **100,000 vectors, Tensor Engine:** a Rust program calls `matmul` with the data already in memory, 8,192 vectors
+  per call. The time is for the multiplication alone, the median of several runs, without ClickHouse.
+- **Language model, 32 tokens:** the time of the query above, with the weights already in memory for Tensor Engine.
+- **Language model, after the first token:** I ran the same query with 1 token and with more tokens. The speed is
+  the number of additional tokens divided by the additional time.
 
 ## How it works
 
